@@ -112,15 +112,17 @@ class Kernel:
         # The runner must stay sealed off: no network (exercises read their
         # input from the `stdin` file, not the wire), no privilege gain, a
         # read-only rootfs, a non-root user and a process cap. /app stays
-        # writable (compiled runtimes build there), so widen the per-run dir
-        # for the non-root container user.
+        # writable, so widen the per-run dir for the non-root container user.
+        # /tmp must allow exec: the C/C++ and Go runtimes build and run their
+        # binaries there. HOME points at /tmp because the nobody user's home
+        # does not exist on the read-only rootfs (Go puts its build cache there).
         os.chmod(root, 0o777)
         env_entries = [f'{k}={v}' for k, v in env.items()]
         config = {
             'Cmd': command,
             'Image': image,
             'User': '65534:65534',
-            'Env': ["PYTHONUNBUFFERED=1", "PYTHONDONTWRITEBYTECODE=1"] + env_entries,
+            'Env': ["PYTHONUNBUFFERED=1", "PYTHONDONTWRITEBYTECODE=1", "HOME=/tmp"] + env_entries,
             'HostConfig': {
                 'Binds': [
                     root + ":/app"
@@ -129,7 +131,7 @@ class Kernel:
                 'CapDrop': ['ALL'],
                 'SecurityOpt': ['no-new-privileges'],
                 'ReadonlyRootfs': True,
-                'Tmpfs': {'/tmp': 'rw,size=16m,noexec,nosuid'},
+                'Tmpfs': {'/tmp': 'rw,size=16m,nosuid'},
                 'PidsLimit': 64,
                 "Memory": 100*1024*1024,
                 "MemorySwap": 100*1024*1024,
