@@ -111,11 +111,10 @@ class Kernel:
         print('== starting a container ==')
         # The runner must stay sealed off: no network (exercises read their
         # input from the `stdin` file, not the wire), no privilege gain, a
-        # read-only rootfs, a non-root user and a process cap. /app stays
-        # writable, so widen the per-run dir for the non-root container user.
-        # /tmp must allow exec: the C/C++ and Go runtimes build and run their
-        # binaries there. HOME points at /tmp because the nobody user's home
-        # does not exist on the read-only rootfs (Go puts its build cache there).
+        # read-only rootfs, a non-root user and a process cap.
+        # HOME is /tmp because Go needs a writable build cache. /tmp needs an
+        # explicit `exec`, as Docker defaults to noexec and the C, C++ and Go
+        # runtimes run their binaries from there.
         os.chmod(root, 0o777)
         env_entries = [f'{k}={v}' for k, v in env.items()]
         config = {
@@ -131,8 +130,8 @@ class Kernel:
                 'CapDrop': ['ALL'],
                 'SecurityOpt': ['no-new-privileges'],
                 'ReadonlyRootfs': True,
-                'Tmpfs': {'/tmp': 'rw,size=16m,nosuid'},
-                'PidsLimit': 64,
+                'Tmpfs': {'/tmp': 'rw,exec,nosuid,size=16m'},
+                'PidsLimit': 256,  # a Go build alone peaks near 75
                 "Memory": 100*1024*1024,
                 "MemorySwap": 100*1024*1024,
                 "CPUQuota": 50000,
