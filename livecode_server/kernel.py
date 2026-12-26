@@ -3,18 +3,20 @@
 Hardened variant: the per-run temp dir is the only place a request can write
 (no path traversal onto the Falcon host), and the runner container has no
 network, no extra capabilities, a non-root user, a read-only rootfs and a
-process cap. A run that ignores the in-container `timeout` is killed from here.
+process cap. A run that outlives RUN_TIMEOUT is killed from here.
 """
 import asyncio
 import aiodocker
+from contextlib import contextmanager
 from pathlib import Path
 import os
+import shutil
 import tempfile
 import json
 from .msgtypes import ExecMessage
 from . import config
 
-# Hard ceiling enforced from the server side, above the in-container `timeout`.
+# Seconds a run may take, above the in-container `timeout` some runtimes have.
 RUN_TIMEOUT = 15
 
 
@@ -27,41 +29,80 @@ class Kernel:
         """
         kspec = config.get_runtime(self.runtime)
         code_filename = msg.code_filename or kspec['code_filename']
-        with tempfile.TemporaryDirectory() as root:
-            self.root = root
+        with self.run_dir() as root:
             if msg.code:
                 self.save_file(root, code_filename, msg.code)
 
             for f in msg.files:
                 self.save_file(root, f['filename'], f['contents'])
 
-            container = await self.start_container(
+            container = await self.create_container(
                 image=kspec['image'],
                 command=msg.command or kspec['command'],
                 root=root,
                 env=msg.env)
 
-            # TODO: read stdout and stderr seperately
             try:
-                async for line in self.read_docker_log_lines(container):
-                    if line.startswith("--MSG--"):
-                        json_message = line[len("--MSG--"):].strip()
-                        msg = json.loads(json_message)
-                        # ignore bad cases
-                        if "msgtype" not in msg:
-                            # TODO: print a warning message
-                            continue
-                    else:
-                        msg = dict(msgtype="write", file="stdout", data=line)
-                    yield msg
-            finally:
+                await container.start()
+                # The log stream stays open until the container exits, so the
+                # clock has to run beside it.
+                watchdog = asyncio.create_task(self.kill_after(container, RUN_TIMEOUT))
                 try:
-                    status = await asyncio.wait_for(container.wait(), RUN_TIMEOUT)
-                except asyncio.TimeoutError:
-                    await container.kill()
-                    status = {"StatusCode": 137}
-                yield {"msgtype": "exitstatus", "exitstatus": status['StatusCode']}
-                await container.delete(force=True)
+                    # TODO: read stdout and stderr seperately
+                    async for line in self.read_docker_log_lines(container):
+                        yield self.parse_line(line)
+                    status = await container.wait()
+                finally:
+                    watchdog.cancel()
+            finally:
+                # Shielded, so that a client that disconnects cannot leave the
+                # container behind.
+                await asyncio.shield(self.remove_container(container))
+            yield {"msgtype": "exitstatus", "exitstatus": status['StatusCode']}
+
+    @contextmanager
+    def run_dir(self):
+        """Creates the dir that is mounted at /app for one run.
+
+        It is world-writable for the container user, so it sits in a 0700
+        parent that keeps other users of the host out.
+        """
+        parent = tempfile.mkdtemp()
+        try:
+            root = os.path.join(parent, "app")
+            os.mkdir(root)
+            os.chmod(root, 0o777)
+            yield root
+        finally:
+            # A submission can leave directories only the container user may
+            # empty. That must not fail the run.
+            shutil.rmtree(parent, ignore_errors=True)
+
+    async def kill_after(self, container, seconds):
+        await asyncio.sleep(seconds)
+        await container.kill()
+
+    async def remove_container(self, container):
+        try:
+            await container.delete(force=True)
+        finally:
+            await container.docker.close()
+
+    def parse_line(self, line):
+        """Returns the message a line of output stands for.
+
+        The program controls its output, so a line that only looks like a
+        message is treated as plain output.
+        """
+        if line.startswith("--MSG--"):
+            try:
+                msg = json.loads(line[len("--MSG--"):])
+            except ValueError:
+                msg = None
+            # only the kernel reports output and the exit status
+            if isinstance(msg, dict) and msg.get("msgtype") not in (None, "write", "exitstatus"):
+                return msg
+        return dict(msgtype="write", file="stdout", data=line)
 
     async def read_docker_log_lines(self, container, max_line_length=1000000):
         """Reads the docker log line by line.
@@ -106,16 +147,15 @@ class Kernel:
         target.write_text(contents)
         target.chmod(0o644)
 
-    async def start_container(self, image, command, root, env):
+    async def create_container(self, image, command, root, env):
         docker = aiodocker.Docker()
-        print('== starting a container ==')
+        print('== creating a container ==')
         # The runner must stay sealed off: no network (exercises read their
         # input from the `stdin` file, not the wire), no privilege gain, a
         # read-only rootfs, a non-root user and a process cap.
         # HOME is /tmp because Go needs a writable build cache. /tmp needs an
         # explicit `exec`, as Docker defaults to noexec and the C, C++ and Go
         # runtimes run their binaries from there.
-        os.chmod(root, 0o777)
         env_entries = [f'{k}={v}' for k, v in env.items()]
         config = {
             'Cmd': command,
@@ -138,8 +178,4 @@ class Kernel:
                 "CPUPeriod": 100000,
             }
         }
-        container = await docker.containers.create(
-            config=config
-        )
-        await container.start()
-        return container
+        return await docker.containers.create(config=config)
